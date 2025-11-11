@@ -1,6 +1,7 @@
 import socket
 import threading
 import sys
+import os
 
 
 # create a lock to ensure only one client/server + one thread accessing at a time
@@ -13,8 +14,9 @@ def main():
     count = 0
 
     # stores all our active connecetions
-    global active_connections
+    global active_connections, file_transfer_in_progress
     active_connections = {}
+    file_transfer_in_progress = {}
 
     # check for port input
     if len(sys.argv) != 2:
@@ -74,6 +76,8 @@ def main():
                 terminate(parts[1])
             elif command == "send":
                 send(parts[1], parts[2])
+            elif command == "sendfile":
+                sendfile(parts[1], parts[2])
             elif command == "exit":
                 exit_program()
                 break
@@ -107,9 +111,10 @@ def handle_connections():
 
         # need to get port used by client (and sent from client) to ensure no duplicated
         # we need this since connection could be from a diff computer (so active_connections dict is not shared)
-        local_port = connection_socket.recv(1024).decode()
-
-        local_port = int(local_port)
+        data = connection_socket.recv(1024).decode()
+        
+    
+        local_port = int(data)
 
         print(f"Got connection from {address[0]}:{local_port}")
 
@@ -146,14 +151,65 @@ def handle_connections():
     s.close()
 
 def handle_messages(count, connection_socket, ip, port):
+    global file_transfer_in_progress
     while True:
         # receive the message
         try:
             data = connection_socket.recv(1024).decode()
-        except:
-            return
+            if not data:  # Connection closed
+                break
+        except Exception as e:
+            print(f"\nConnection error with {ip}:{port}: {e}\n> ", end='')
+            break
+            
+        # need to check if the data being sent is a file
+        if "FILE_transmit" in data:
+            print(f"Receiving file from {ip}:{port}...")
+            
+            # extract the metadata of the file being received
+            try:
+                parts = data.split(":", 2)
+                if len(parts) != 3:
+                    print(f"Invalid file transfer format\n> ", end='')
+                    continue
+                    
+                command, filename, filesize = parts
+                filesize = int(filesize)
+            except (ValueError, IndexError) as e:
+                print(f"Error parsing file transfer metadata: {e}\n> ", end='')
+                continue
+
+            # send an ack message to allow the sender to send the file contents
+            connection_socket.send("VALID_FILE_CONNECTION".encode())
+
+            try:
+                # create the new file name (extract just the filename, not path)
+                new_filename = os.path.basename(filename)
+
+                # keep a running storage of the total file, and append all new data to it
+                total_file = b''
+                while len(total_file) < filesize:
+                    remaining = filesize - len(total_file)
+                    chunk_size = min(4096, remaining)
+                    chunk = connection_socket.recv(chunk_size)
+                    
+                    if not chunk:  # Connection closed
+                        print(f"Connection closed during file transfer\n> ", end='')
+                        return
+                    
+                    total_file += chunk
+                
+                # open the new file and write total_file to it
+                with open(new_filename, "wb") as f:
+                    f.write(total_file)
+                print(f"Successfully received file: {new_filename}\n> ", end='')
+                
+            except Exception as e:
+                print(f"Cannot create the file {new_filename}: {e}\n> ", end='')
+            continue
+            
         # if client sends terminate message, close the connection
-        if data == "terminate":
+        elif data == "terminate":
             print(f"\nConnection terminated by {ip}:{port}\n> ", end='')
             connection_socket.close()
             # delete connection from dict of active connections
@@ -182,7 +238,8 @@ def help():
         "5. list\n"
         "6. terminate <connection id>\n"
         "7. send <connection id> <message>\n"
-        "8. exit\b"
+        "8. sendfile <connection_id> <filename>\n"
+        "9. exit\b"
     )
     print(help_text)
 
@@ -289,6 +346,54 @@ def send(conn_id, message):
             socket = active_connections[int(conn_id)]
             socket['conn_socket'].send(message.encode())
             print(f"Sent message to Connection {conn_id} ({active_connections[conn_id]['ip']}:{active_connections[conn_id]['port']})")
+
+
+def sendfile(conn_id, filename):
+    global count, active_connections, port
+    conn_id = int(conn_id)
+
+    # check if the receiving client is a valid connection
+    with lock:
+        if conn_id not in active_connections:
+            print(f"Invalid Connection ID\n> ", end='')
+            return
+
+        # extract connection_id's connection, and send message through it
+        socket = active_connections[int(conn_id)]['conn_socket']
+    
+    try:
+        # check if the file is valid before sending it
+        if not os.path.exists(filename):
+            print(f"Not a valid file\n> ", end='')
+            return
+            
+        # extract the file size
+        filesize = os.path.getsize(filename)
+        
+        if filesize == 0:
+            print(f"Not a valid file\n> ", end='')
+            return
+        
+        # send the initial connection message, so client knows to expect a file
+        socket.send(f"FILE_transmit:{filename}:{filesize}".encode())
+
+        # open the file as binary so even images transmit safely
+        with open(filename, "rb") as f:
+            while (1):
+                bytes_read = f.read(4096)
+                if not bytes_read:
+                    break
+                socket.sendall(bytes_read)
+        print(f"Sent file to Connection {conn_id} ({active_connections[conn_id]['ip']}:{active_connections[conn_id]['port']})")
+    except Exception as e:
+        print(f"Not a valid file")
+        return
+    finally:
+        # storage block to say file transfer is finished
+        file_transfer_in_progress[conn_id] = False
+            
+
+
 
 def exit_program():
     global count, active_connections, port
