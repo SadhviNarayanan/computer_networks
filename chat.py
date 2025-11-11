@@ -155,7 +155,7 @@ def handle_messages(count, connection_socket, ip, port):
     while True:
         # receive the message
         try:
-            data = connection_socket.recv(1024).decode()
+            data = connection_socket.recv(1024).decode(errors='ignore')
             if not data:  # Connection closed
                 break
         except Exception as e:
